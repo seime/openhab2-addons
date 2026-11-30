@@ -136,6 +136,8 @@ public class HomieThingHandler extends AbstractMQTTThingHandler implements Devic
             updateChannels();
         }
 
+        // the status follows the $state attribute of the device, which is only known after it has been received
+        updateStatus(ThingStatus.UNKNOWN);
         super.initialize();
     }
 

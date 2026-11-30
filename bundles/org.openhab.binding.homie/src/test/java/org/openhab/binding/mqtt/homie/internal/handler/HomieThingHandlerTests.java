@@ -35,6 +35,7 @@ import org.eclipse.jdt.annotation.Nullable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.invocation.InvocationOnMock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -185,6 +186,22 @@ public class HomieThingHandlerTests {
 
         verify(callbackMock).statusUpdated(eq(thing), argThat(arg -> ThingStatus.ONLINE.equals(arg.getStatus())
                 && ThingStatusDetail.NONE.equals(arg.getStatusDetail())));
+    }
+
+    @Test
+    public void thingIsUnknownUntilReadyStateIsReceived() {
+        doReturn(future).when(thingHandler.device.attributes).subscribeAndReceive(any(), any(), anyString(), any(),
+                anyInt());
+        doReturn(future).when(thingHandler.device.attributes).unsubscribe();
+        doNothing().when(thingHandler).accept(any());
+        thingHandler.device.attributes.state = ReadyState.ready;
+
+        thingHandler.initialize();
+
+        ArgumentCaptor<ThingStatusInfo> statuses = ArgumentCaptor.forClass(ThingStatusInfo.class);
+        verify(callbackMock, atLeastOnce()).statusUpdated(eq(thing), statuses.capture());
+        assertThat(statuses.getAllValues().stream().map(ThingStatusInfo::getStatus).toList(),
+                is(List.of(ThingStatus.UNKNOWN, ThingStatus.ONLINE)));
     }
 
     @Test
