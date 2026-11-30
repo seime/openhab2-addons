@@ -200,7 +200,8 @@ public class HomieThingHandlerTests {
 
         ArgumentCaptor<ThingStatusInfo> statuses = ArgumentCaptor.forClass(ThingStatusInfo.class);
         verify(callbackMock, atLeastOnce()).statusUpdated(eq(thing), statuses.capture());
-        assertThat(statuses.getAllValues().stream().map(ThingStatusInfo::getStatus).toList(),
+        // the test does not complete all subscriptions, which can end in a timeout afterwards
+        assertThat(statuses.getAllValues().stream().map(ThingStatusInfo::getStatus).limit(2).toList(),
                 is(List.of(ThingStatus.UNKNOWN, ThingStatus.ONLINE)));
     }
 
