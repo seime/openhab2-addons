@@ -2147,7 +2147,9 @@ public class Clip2ThingHandler extends BaseThingHandler {
         UpdateStatusV2 status = resource.getUpdateStatus();
         if (status != null) {
             thing.setProperty(PROPERTY_FIRMWARE_UPDATE_STATE, status.toString());
-            if (hasConnectivityIssue) {
+            // while dependencies are loading the connectivity state may not be known yet, and
+            // updateDependencies() sets the final status (including the firmware state) when done
+            if (hasConnectivityIssue || !updateDependenciesDone) {
                 return;
             }
             if (status == UpdateStatusV2.INSTALLING) {
