@@ -289,7 +289,7 @@ public class Clip2Bridge implements Closeable {
         @Override
         public void onClosed(@Nullable Stream stream) {
             Objects.requireNonNull(stream);
-            if (bridgeHandler.isUpdatingOwnFirmware()) {
+            if (isClosedForOwnFirmwareUpdate()) {
                 // stream closes if firmware is updating; this is no error so just complete the future silently
                 if (!completable.isDone()) {
                     completable.complete(Boolean.FALSE);
@@ -341,7 +341,7 @@ public class Clip2Bridge implements Closeable {
         @Override
         public void onReset(@Nullable Stream stream, @Nullable ResetFrame frame) {
             Objects.requireNonNull(stream);
-            if (bridgeHandler.isUpdatingOwnFirmware()) {
+            if (isClosedForOwnFirmwareUpdate()) {
                 // stream closes if firmware is updating; this is no error so just complete the future silently
                 if (!completable.isDone()) {
                     completable.complete(Boolean.FALSE);
@@ -398,7 +398,7 @@ public class Clip2Bridge implements Closeable {
         @Override
         public void onClose(@Nullable Session session, @Nullable GoAwayFrame frame) {
             Objects.requireNonNull(session);
-            if (bridgeHandler.isUpdatingOwnFirmware()) {
+            if (isClosedForOwnFirmwareUpdate()) {
                 // stream closes if firmware is updating; this is no error so return silently
                 return;
             }
@@ -408,7 +408,7 @@ public class Clip2Bridge implements Closeable {
         @Override
         public void onFailure(@Nullable Session session, @Nullable Throwable failure) {
             Objects.requireNonNull(session);
-            if (bridgeHandler.isUpdatingOwnFirmware()) {
+            if (isClosedForOwnFirmwareUpdate()) {
                 // stream closes if firmware is updating; this is no error so return silently
                 return;
             }
@@ -728,9 +728,9 @@ public class Clip2Bridge implements Closeable {
     private final ReadWriteLock sessionUseCreateLock = new ReentrantReadWriteLock(true); // i.e. fair
     private final Map<Integer, Future<?>> fatalErrorTasks = new ConcurrentHashMap<>();
 
-    private boolean recreatingSession;
-    private boolean closing;
-    private State onlineState = State.CLOSED;
+    private volatile boolean recreatingSession;
+    private volatile boolean closing;
+    private volatile State onlineState = State.CLOSED;
     private @Nullable Instant lastRequestTime;
     private Instant sessionExpireTime = Instant.MAX;
 
@@ -856,6 +856,19 @@ public class Clip2Bridge implements Closeable {
             stopHttp2Client();
         } catch (ApiException e) {
         }
+    }
+
+    /**
+     * Check if the bridge closed the connection because it is updating its own firmware. A close that this class
+     * initiated itself is never caused by an update.
+     */
+    private boolean isClosedForOwnFirmwareUpdate() {
+        if (bridgeHandler.isUpdatingOwnFirmware()) {
+            return true;
+        }
+        // read without locking, as the bridge handler is called while it may hold its own lock
+        return onlineState == State.ACTIVE && !closing && !recreatingSession
+                && bridgeHandler.isClosedForOwnFirmwareUpdate();
     }
 
     /**
