@@ -439,7 +439,7 @@ public abstract class AbstractMQTTThingHandler extends BaseThingHandler
         if (state != null && connection != null) {
             state.start(connection, scheduler, 0);
             // the topic may have been removed meanwhile, which stopped a subscription that had not been started yet
-            if (availabilityStates.get(availability_topic) != state) {
+            if (!state.equals(availabilityStates.get(availability_topic))) {
                 state.stop();
             }
         }
