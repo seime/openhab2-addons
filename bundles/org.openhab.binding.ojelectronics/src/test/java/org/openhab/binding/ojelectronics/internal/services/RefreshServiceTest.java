@@ -16,6 +16,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.*;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeoutException;
@@ -28,6 +30,7 @@ import org.eclipse.jetty.client.HttpClient;
 import org.eclipse.jetty.client.api.Request;
 import org.eclipse.jetty.client.api.Response;
 import org.eclipse.jetty.client.api.Result;
+import org.eclipse.jetty.client.util.BufferingResponseListener;
 import org.eclipse.jetty.http.HttpMethod;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -91,6 +94,23 @@ public class RefreshServiceTest {
         ArgumentCaptor<StateChangedCallback> captor = ArgumentCaptor.forClass(StateChangedCallback.class);
         verify(connection).stateChanged(captor.capture());
         return captor.getValue();
+    }
+
+    private Runnable reconnectedCallbackOf(Connection connection) {
+        ArgumentCaptor<Runnable> captor = ArgumentCaptor.forClass(Runnable.class);
+        verify(connection).reconnected(captor.capture());
+        return captor.getValue();
+    }
+
+    private void completeGroupContentsRequest(int index) {
+        BufferingResponseListener listener = (BufferingResponseListener) groupContentRequests.get(index);
+        Response response = mock(Response.class);
+        when(response.getStatus()).thenReturn(200);
+        listener.onContent(response, ByteBuffer.wrap("{}".getBytes(StandardCharsets.UTF_8)));
+        Result result = mock(Result.class);
+        when(result.isFailed()).thenReturn(false);
+        when(result.getResponse()).thenReturn(response);
+        listener.onComplete(result);
     }
 
     private static Result failedResult(String message) {
@@ -205,5 +225,36 @@ public class RefreshServiceTest {
         groupContentRequests.get(1).onComplete(failedResult("Idle timeout 30000 ms"));
 
         verify(connectionLost).accept("Idle timeout 30000 ms");
+    }
+
+    @Test
+    public void restartWhileGroupContentsAreHandledDoesNotStartTheNewConnectionEarly() {
+        start();
+        doAnswer(invocation -> {
+            start();
+            return null;
+        }).when(initializationDone).accept(any(), any());
+
+        completeGroupContentsRequest(0);
+
+        // the new connection only starts once its own group contents have been read
+        verify(connections.get(1), never()).start();
+        // the connection of the replaced run is stopped, also if it was started after the restart stopped it
+        verify(connections.get(0), atLeastOnce()).stop();
+    }
+
+    @Test
+    public void groupContentsResponseOfAnEarlierStartDoesNotEndTheInitializationOfTheNewStart() {
+        start();
+        doAnswer(invocation -> {
+            start();
+            return null;
+        }).when(initializationDone).accept(any(), any());
+
+        completeGroupContentsRequest(0);
+        reconnectedCallbackOf(connections.get(1)).run();
+
+        // the group contents of the new run are still being read, so the reconnect does not read them again
+        verify(request, times(2)).send(any(Response.CompleteListener.class));
     }
 }
