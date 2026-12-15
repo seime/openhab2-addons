@@ -17,6 +17,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
@@ -650,18 +651,24 @@ public class HassLinkBridgeHandler extends BaseBridgeHandler implements HomeAssi
         // Initial subscription states are snapshots, not live transitions; don't fire stateless trigger channels.
         Map<String, CompressedEntityState> addedEntities = compressedEvent.a;
         if (addedEntities != null) {
+            List<EntityState> snapshot = new ArrayList<>(addedEntities.size());
             for (Map.Entry<String, CompressedEntityState> entry : addedEntities.entrySet()) {
                 String entityId = entry.getKey();
                 CompressedEntityState compState = entry.getValue();
 
-                if (entityId.isBlank()) {
+                if (!EntityUtils.isValidEntityId(entityId)) {
                     continue;
                 }
                 String newState = Objects.requireNonNullElse(compState.state, "");
                 Map<String, JsonElement> newAttributes = Objects.requireNonNullElse(compState.attributes, Map.of());
                 EntityState state = new EntityState(entityId, newState, newAttributes);
-                cacheAndDispatchSnapshot(state);
+                lastKnownStates.put(entityId, state);
+                snapshot.add(state);
             }
+            // Cache the whole snapshot before dispatching it, so device handlers that derive their Thing status from
+            // all of their entities never see a partially filled cache after a reconnect.
+            syncWeatherForecastSubscriptions();
+            snapshot.forEach(this::dispatchSnapshot);
         }
 
         // Diffs represent live state changes and should use the normal update path, including trigger dispatch.
@@ -761,7 +768,11 @@ public class HassLinkBridgeHandler extends BaseBridgeHandler implements HomeAssi
         }
         lastKnownStates.put(entityId, state);
         syncWeatherForecastSubscriptions();
-        Set<HassLinkDeviceHandler> handlers = entityHandlers.get(entityId);
+        dispatchSnapshot(state);
+    }
+
+    private void dispatchSnapshot(EntityState state) {
+        Set<HassLinkDeviceHandler> handlers = entityHandlers.get(state.entityId());
         if (handlers != null) {
             handlers.forEach(handler -> handler.onEntityStateSnapshot(state));
         }
