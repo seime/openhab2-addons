@@ -30,9 +30,9 @@ The following table shows the Thing configuration parameters for `bridge` and `a
 
 | Name              | Type    | Description                                          | Default   | Required | Advanced |
 |-------------------|---------|------------------------------------------------------|-----------|----------|----------|
-| `ipAddress`       | text    | IP v4 address of the HomeKit accessory.              | see below | no       | no       |
+| `uniqueId`        | text    | Unique accessory identifier as discovered by mDNS.   | see below | yes      | no       |
+| `ipAddress`       | text    | IP v4 address of the HomeKit accessory.              | see below | no       | yes      |
 | `httpHostHeader`  | text    | The server (host) name as discovered by mDNS.        | see below | no       | yes      |
-| `uniqueId`        | text    | Unique accessory identifier as discovered by mDNS.   | see below | yes      | yes      |
 | `refreshInterval` | integer | Interval at which the accessory is polled in sec.    | 60        | no       | yes      |
 
 NOTE: as a general rule, if you create the Things via the Inbox from the mDNS discovery result, then all of the above configuration parameters will have their proper values already preset.
