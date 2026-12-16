@@ -272,4 +272,19 @@ class TestAccessoryEndpointSelection {
         listener.getValue().accept(new HomekitEndpoint("127.0.0.1:3", "fake.local:3"));
         assertTrue(scheduled.isEmpty(), "no reconnect after dispose");
     }
+
+    @Test
+    void reconnectStopsPollingUntilOnlineAgain() throws Exception {
+        TestHandler handler = createHandler(config(null));
+        ScheduledFuture<?> polling = mock(ScheduledFuture.class);
+        Field refreshTask = HomekitBaseAccessoryHandler.class.getDeclaredField("refreshTask");
+        refreshTask.setAccessible(true);
+        refreshTask.set(handler, polling);
+
+        handler.initialize();
+        runScheduled();
+
+        verify(polling).cancel(true);
+        assertNull(refreshTask.get(handler));
+    }
 }

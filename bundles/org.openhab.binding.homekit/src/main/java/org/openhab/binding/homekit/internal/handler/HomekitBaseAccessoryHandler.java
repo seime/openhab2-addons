@@ -491,6 +491,8 @@ public abstract class HomekitBaseAccessoryHandler extends BaseThingHandler imple
         }
         connectionAttemptRunning = true;
         try {
+            // polling needs the transport that is about to be closed; it is restarted when the thing is online again
+            cancelRefreshTasks();
             if (ipTransport instanceof IpTransport transport) { // close prior transport (if any)
                 transport.close();
                 ipTransport = null;
