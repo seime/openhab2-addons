@@ -354,6 +354,16 @@ public abstract class HomekitBaseAccessoryHandler extends BaseThingHandler imple
                 return;
             }
             logger.debug("{} accessory announced at {}; reconnecting", thing.getUID(), announced.ipAddress());
+            rescheduleConnectionAttempt();
+        }
+    }
+
+    /**
+     * Replaces any pending connection attempt, which may be far out due to the back-off, by one after the minimum
+     * delay.
+     */
+    private void rescheduleConnectionAttempt() {
+        synchronized (endpointListenerLock) {
             if (connectionAttemptTask instanceof ScheduledFuture<?> task) {
                 task.cancel(false);
             }
@@ -671,8 +681,7 @@ public abstract class HomekitBaseAccessoryHandler extends BaseThingHandler imple
             keyStore.setAccessoryKey(uniqueId, accessoryKey);
 
             logger.debug("{} completed Pair-Setup; starting Pair-Verify", thing.getUID());
-            connectionAttemptDelay = MIN_CONNECTION_ATTEMPT_DELAY_SECONDS; // reset delay on manual pairing
-            scheduleConnectionAttempt();
+            rescheduleConnectionAttempt();
             return ACTION_RESULT_OK; // pairing succeeded
         } catch (Exception e) {
             // catch all; log all exceptions
