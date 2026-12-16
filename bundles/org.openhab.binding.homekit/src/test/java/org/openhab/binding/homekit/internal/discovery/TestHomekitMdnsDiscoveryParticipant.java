@@ -274,4 +274,29 @@ class TestHomekitMdnsDiscoveryParticipant {
                 participant.getEndpoint("AA:AA:AA:AA:AA:AA"));
         assertNull(participant.lookupEndpoint("BB:BB:BB:BB:BB:BB"));
     }
+
+    @Test
+    void testAccessoryWithSeveralAddressesKeepsTheOneInUse() {
+        List<HomekitEndpoint> notified = new ArrayList<>();
+        participant.addEndpointListener("C1:4D:5B:11:B0:5A", notified::add);
+
+        ServiceInfo first = mockService("10.0.0.13", 51827, "C1:4D:5B:11:B0:5A", 1);
+        when(first.getInet4Addresses())
+                .thenReturn(new Inet4Address[] { mockInet4("10.0.0.13"), mockInet4("10.0.1.13") });
+        ServiceInfo reordered = mockService("10.0.1.13", 51827, "C1:4D:5B:11:B0:5A", 1);
+        when(reordered.getInet4Addresses())
+                .thenReturn(new Inet4Address[] { mockInet4("10.0.1.13"), mockInet4("10.0.0.13") });
+
+        participant.createResult(first);
+        participant.createResult(reordered);
+        participant.createResult(first);
+
+        assertEquals(List.of(new HomekitEndpoint("10.0.0.13:51827", "test.local:51827")), notified);
+        assertEquals(new HomekitEndpoint("10.0.0.13:51827", "test.local:51827"),
+                participant.getEndpoint("C1:4D:5B:11:B0:5A"));
+
+        // the address in use is gone, so the endpoint changes
+        participant.createResult(mockService("10.0.1.13", 51827, "C1:4D:5B:11:B0:5A", 1));
+        assertEquals(new HomekitEndpoint("10.0.1.13:51827", "test.local:51827"), notified.getLast());
+    }
 }

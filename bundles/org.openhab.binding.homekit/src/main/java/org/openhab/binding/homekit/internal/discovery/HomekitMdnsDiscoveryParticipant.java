@@ -27,6 +27,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.function.Consumer;
+import java.util.stream.Stream;
 
 import javax.jmdns.ServiceInfo;
 
@@ -215,7 +216,7 @@ public class HomekitMdnsDiscoveryParticipant extends AbstractDiscoveryService im
         if (info == null) {
             return null;
         }
-        updateEndpoint(info);
+        updateEndpoint(info, service);
 
         // if we already have a pending entry, don't start another pipeline
         DiscoveryInfo existing = pendingDiscoveryResults.putIfAbsent(info.ip, info);
@@ -273,7 +274,7 @@ public class HomekitMdnsDiscoveryParticipant extends AbstractDiscoveryService im
         for (ServiceInfo service : mdnsClient.list(SERVICE_TYPE, LOOKUP_TIMEOUT)) {
             DiscoveryInfo info = createDiscoveryInfo(service);
             if (info != null) {
-                updateEndpoint(info);
+                updateEndpoint(info, service);
             }
         }
         return getEndpoint(uniqueId);
@@ -304,12 +305,19 @@ public class HomekitMdnsDiscoveryParticipant extends AbstractDiscoveryService im
         });
     }
 
-    private void updateEndpoint(DiscoveryInfo info) {
+    private void updateEndpoint(DiscoveryInfo info, ServiceInfo service) {
         if (info.port <= 0) {
             return; // the accessory protocol always runs on an announced port; ignore incomplete records
         }
-        HomekitEndpoint endpoint = new HomekitEndpoint(info.ip + ":" + info.port, getHostName(info.server, info.port));
         String key = endpointKey(info.uniqueId);
+        String hostName = getHostName(info.server, info.port);
+        HomekitEndpoint known = endpoints.get(key);
+        if (known != null && known.hostName().equals(hostName)
+                && getIps(service).anyMatch(ip -> known.ipAddress().equals(ip + ":" + info.port))) {
+            // an accessory with several addresses may announce them in any order; keep the one already in use
+            return;
+        }
+        HomekitEndpoint endpoint = new HomekitEndpoint(info.ip + ":" + info.port, hostName);
         if (endpoint.equals(endpoints.put(key, endpoint))) {
             return;
         }
@@ -473,8 +481,11 @@ public class HomekitMdnsDiscoveryParticipant extends AbstractDiscoveryService im
      * Helper method to get the first IPv4 address from a ServiceInfo, or null if none found.
      */
     private @Nullable String getIp(ServiceInfo service) {
-        return Arrays.stream(service.getInet4Addresses()).filter(Objects::nonNull).map(ipv4 -> ipv4.getHostAddress())
-                .findFirst().orElse(null);
+        return getIps(service).findFirst().orElse(null);
+    }
+
+    private Stream<String> getIps(ServiceInfo service) {
+        return Arrays.stream(service.getInet4Addresses()).filter(Objects::nonNull).map(ipv4 -> ipv4.getHostAddress());
     }
 
     /**

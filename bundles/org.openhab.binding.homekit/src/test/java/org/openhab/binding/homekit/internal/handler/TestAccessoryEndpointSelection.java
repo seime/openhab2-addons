@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -34,6 +35,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters;
@@ -79,6 +81,8 @@ class TestAccessoryEndpointSelection {
     private @NonNullByDefault({}) ThingHandlerCallback callback;
     private @NonNullByDefault({}) ScheduledExecutorService scheduler;
     private final List<Runnable> scheduled = new ArrayList<>();
+    private final List<Long> delays = new ArrayList<>();
+    private final List<ScheduledFuture<?>> futures = new ArrayList<>();
     private @Nullable TestHandler handler;
     private @Nullable ServerSocket server;
 
@@ -131,7 +135,10 @@ class TestAccessoryEndpointSelection {
         scheduler = mock(ScheduledExecutorService.class);
         doAnswer(invocation -> {
             scheduled.add(invocation.getArgument(0));
-            return mock(ScheduledFuture.class);
+            delays.add(invocation.getArgument(1));
+            ScheduledFuture<?> future = mock(ScheduledFuture.class);
+            futures.add(future);
+            return future;
         }).when(scheduler).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
     }
 
@@ -286,5 +293,116 @@ class TestAccessoryEndpointSelection {
 
         verify(polling).cancel(true);
         assertNull(refreshTask.get(handler));
+    }
+
+    private Consumer<HomekitEndpoint> endpointListener() {
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<Consumer<HomekitEndpoint>> listener = ArgumentCaptor.forClass(Consumer.class);
+        verify(participant).addEndpointListener(eq(UNIQUE_ID), listener.capture());
+        return listener.getValue();
+    }
+
+    @Test
+    void pairingIsNotInterruptedByTheAnnouncementOfItsOwnLookup() throws Exception {
+        when(keyStore.getAccessoryKey(UNIQUE_ID)).thenReturn(null);
+        ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+        this.server = server;
+        startFakeAccessory(server);
+        HomekitEndpoint endpoint = new HomekitEndpoint("127.0.0.1:" + server.getLocalPort(), "fake.local");
+
+        TestHandler handler = createHandler(config(null));
+        handler.initialize();
+        scheduled.clear();
+        Consumer<HomekitEndpoint> listener = endpointListener();
+        List<Integer> scheduledDuringLookup = new ArrayList<>();
+        when(participant.lookupEndpoint(UNIQUE_ID)).thenAnswer(invocation -> {
+            doReturn(endpoint).when(participant).getEndpoint(UNIQUE_ID);
+            listener.accept(endpoint); // the lookup caches the endpoint, which notifies the listeners
+            scheduledDuringLookup.add(scheduled.size());
+            return endpoint;
+        });
+
+        assertTimeoutPreemptively(Duration.ofSeconds(30), () -> handler.pair("123-45-678", false));
+
+        assertEquals(List.of(0), scheduledDuringLookup, "no reconnect while pairing");
+        assertTrue(scheduled.isEmpty(), "the endpoint used for pairing is no reason to reconnect afterwards");
+    }
+
+    @Test
+    void endpointAnnouncedDuringAConnectionAttemptIsHandledAfterwards() throws Exception {
+        TestHandler handler = createHandler(config(null));
+        handler.initialize();
+        Consumer<HomekitEndpoint> listener = endpointListener();
+        HomekitEndpoint announced = new HomekitEndpoint("127.0.0.1:2", "fake.local:2");
+        when(participant.lookupEndpoint(UNIQUE_ID)).thenAnswer(invocation -> {
+            // announced just after the lookup missed the accessory
+            doReturn(announced).when(participant).getEndpoint(UNIQUE_ID);
+            listener.accept(announced);
+            assertTrue(scheduled.isEmpty(), "no reconnect while the attempt runs");
+            return null;
+        });
+
+        runScheduled();
+
+        // the back-off retry is replaced by a prompt one
+        assertEquals(List.of(4L, 2L), delays.subList(1, delays.size()));
+        verify(futures.get(1)).cancel(false);
+    }
+
+    @Test
+    void disposeDuringEndpointLookupStopsTheAttempt() throws Exception {
+        TestHandler handler = createHandler(config(null));
+        handler.initialize();
+        when(participant.lookupEndpoint(UNIQUE_ID)).thenAnswer(invocation -> {
+            handler.dispose();
+            return new HomekitEndpoint("127.0.0.1:2", "fake.local:2");
+        });
+
+        runScheduled();
+        this.handler = null;
+
+        verify(macResolver, never()).resolveMac(any());
+        Field ipTransport = HomekitBaseAccessoryHandler.class.getDeclaredField("ipTransport");
+        ipTransport.setAccessible(true);
+        assertNull(ipTransport.get(handler), "no connection after dispose");
+        assertTrue(scheduled.isEmpty(), "no retry after dispose");
+    }
+
+    @Test
+    void endpointAnnouncedDuringSessionUpgradeIsHandledAfterwards() throws Exception {
+        TestHandler handler = createHandler(config(null));
+        handler.initialize();
+        runScheduled(); // accessory not found yet
+        scheduled.clear();
+        delays.clear();
+        Consumer<HomekitEndpoint> listener = endpointListener();
+        Field upgrade = HomekitBaseAccessoryHandler.class.getDeclaredField("sessionUpgradeInProgress");
+        upgrade.setAccessible(true);
+        ((AtomicBoolean) upgrade.get(handler)).set(true);
+        HomekitEndpoint announced = new HomekitEndpoint("127.0.0.1:2", "fake.local:2");
+        when(participant.getEndpoint(UNIQUE_ID)).thenReturn(announced);
+
+        listener.accept(announced);
+        assertTrue(scheduled.isEmpty(), "a reconnect would be skipped during the upgrade");
+
+        Method fetch = HomekitBaseAccessoryHandler.class.getDeclaredMethod("fetchAccessoriesAfterUpgrade");
+        fetch.setAccessible(true);
+        fetch.invoke(handler);
+
+        assertEquals(List.of(2L), delays, "reconnect once the upgrade has finished");
+    }
+
+    @Test
+    void invalidConfiguredAddressIsAnErrorEvenIfTheAccessoryIsAnnounced() throws Exception {
+        when(participant.getEndpoint(UNIQUE_ID)).thenReturn(new HomekitEndpoint("127.0.0.1:2", "fake.local:2"));
+        TestHandler handler = createHandler(config("not-an-address"));
+        handler.initialize();
+
+        runScheduled();
+
+        ThingStatusInfo status = lastStatus();
+        assertEquals(ThingStatusDetail.CONFIGURATION_ERROR, status.getStatusDetail());
+        assertEquals("@text/error.invalid-ip-address", status.getDescription());
+        verify(macResolver, never()).resolveMac(any());
     }
 }
