@@ -352,19 +352,6 @@ public class HassLinkBridgeHandler extends BaseBridgeHandler implements HomeAssi
     }
 
     /**
-     * Replays the last known state for an entity to its handlers without requesting an update from Home Assistant.
-     *
-     * @param entityId the entity whose cached state should be replayed
-     */
-    public void replayCachedEntityState(String entityId) {
-        EntityState cachedState = lastKnownStates.get(entityId);
-        if (cachedState != null) {
-            // Only dispatch: writing the state back could overwrite a newer one received in the meantime
-            dispatchSnapshot(cachedState);
-        }
-    }
-
-    /**
      * Requests Home Assistant to refresh an entity. The updated state is delivered asynchronously through the
      * subscribed WebSocket state events.
      *

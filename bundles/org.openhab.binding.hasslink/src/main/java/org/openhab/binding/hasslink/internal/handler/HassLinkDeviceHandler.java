@@ -19,7 +19,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.Predicate;
@@ -86,7 +85,11 @@ public class HassLinkDeviceHandler extends BaseThingHandler {
     private final HassLinkDynamicCommandDescriptionProvider commandDescriptionProvider;
 
     // Maps entityId -> Set of channel UIDs configured for it
-    private final Map<String, Set<ChannelUID>> entityToChannelsMap = new ConcurrentHashMap<>();
+    // Replaced as a whole, never modified in place, so readers see either the previous or the new mappings
+    private volatile Map<String, Set<ChannelUID>> entityToChannelsMap = Map.of();
+    // Orders the publication of channel states: a replay of a cached state reads the cache under this lock, and the
+    // bridge caches every state before it dispatches it, so a replay cannot publish a state older than a live update
+    private final Object channelStateLock = new Object();
 
     private final Object registeredBridgeHandlerLock = new Object();
     private @Nullable HassLinkBridgeHandler registeredBridgeHandler;
@@ -129,7 +132,7 @@ public class HassLinkDeviceHandler extends BaseThingHandler {
                 handlerToUnregister = registeredBridgeHandler;
                 registeredBridgeHandler = null;
                 requiredEntityIds.clear();
-                entityToChannelsMap.clear();
+                entityToChannelsMap = Map.of();
             }
 
             if (handlerToUnregister != null) {
@@ -173,9 +176,25 @@ public class HassLinkDeviceHandler extends BaseThingHandler {
         Channel channel = getThing().getChannel(channelUID);
         String entityId = channel == null ? null : getConfiguredEntityId(channel);
         if (entityId != null) {
-            HassLinkBridgeHandler bridgeHandler = getBridgeHandler();
-            if (bridgeHandler != null) {
-                bridgeHandler.replayCachedEntityState(entityId);
+            replayCachedEntityState(entityId);
+        }
+    }
+
+    /**
+     * Publishes the last known state of an entity again without requesting an update from Home Assistant.
+     */
+    private void replayCachedEntityState(String entityId) {
+        if (disposed || getCallback() == null) {
+            return;
+        }
+        HassLinkBridgeHandler bridgeHandler = getBridgeHandler();
+        if (bridgeHandler == null) {
+            return;
+        }
+        synchronized (channelStateLock) {
+            EntityState cachedState = bridgeHandler.getCachedEntityState(entityId);
+            if (cachedState != null) {
+                applyEntityStateLocked(cachedState, this::refreshChannelData);
             }
         }
     }
@@ -237,7 +256,14 @@ public class HassLinkDeviceHandler extends BaseThingHandler {
             buildChannels(false);
         }
 
-        if (!entityToChannelsMap.containsKey(entityState.entityId())) {
+        synchronized (channelStateLock) {
+            applyEntityStateLocked(entityState, channelDataDispatcher);
+        }
+    }
+
+    private void applyEntityStateLocked(EntityState entityState,
+            BiConsumer<Channel, ParsedData> channelDataDispatcher) {
+        if (disposed || !entityToChannelsMap.containsKey(entityState.entityId())) {
             return;
         }
 
@@ -452,8 +478,7 @@ public class HassLinkDeviceHandler extends BaseThingHandler {
             // 7. Synchronize entity handler registrations and notify bridge of mapping changes
             syncRegistrations(bridgeHandler, targetEntityIds, newEntityToChannelsMap.keySet());
 
-            this.entityToChannelsMap.clear();
-            this.entityToChannelsMap.putAll(newEntityToChannelsMap);
+            this.entityToChannelsMap = Map.copyOf(newEntityToChannelsMap);
 
             if (entityToChannelsMap.isEmpty()) {
                 if (filteredEntityIds.isEmpty()) {
@@ -626,10 +651,12 @@ public class HassLinkDeviceHandler extends BaseThingHandler {
     }
 
     private void syncEntityStates(HassLinkBridgeHandler bridgeHandler) {
-        for (String entityId : entityToChannelsMap.keySet()) {
-            EntityState state = bridgeHandler.getCachedEntityState(entityId);
-            if (state != null) {
-                applyStateUpdates(state, this::refreshChannelData);
+        synchronized (channelStateLock) {
+            for (String entityId : entityToChannelsMap.keySet()) {
+                EntityState state = bridgeHandler.getCachedEntityState(entityId);
+                if (state != null) {
+                    applyStateUpdates(state, this::refreshChannelData);
+                }
             }
         }
     }
