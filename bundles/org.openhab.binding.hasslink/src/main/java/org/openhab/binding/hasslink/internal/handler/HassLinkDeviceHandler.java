@@ -69,6 +69,7 @@ import com.google.gson.Gson;
  * updating states, and providing dynamic state options via {@link HassLinkDynamicStateDescriptionProvider}.
  *
  * @author Jimmy Tanagra - Initial contribution
+ * @author Arne Seime - Relay Home Assistant availability as Thing status
  */
 @NonNullByDefault
 public class HassLinkDeviceHandler extends BaseThingHandler {

@@ -61,6 +61,7 @@ import com.google.gson.JsonPrimitive;
  * Unit tests for {@link HassLinkDeviceHandler}.
  *
  * @author Jimmy Tanagra - Initial contribution
+ * @author Arne Seime - Tests for Thing availability status
  */
 class HassLinkDeviceHandlerTest {
 
