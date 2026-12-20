@@ -97,6 +97,8 @@ public class HassLinkBridgeHandler extends BaseBridgeHandler implements HomeAssi
     private final Set<HassLinkDeviceHandler> registeredDeviceHandlers = ConcurrentHashMap.newKeySet();
     private final Map<String, Set<HassLinkDeviceHandler>> entityHandlers = new ConcurrentHashMap<>();
     private final Map<String, EntityState> lastKnownStates = new ConcurrentHashMap<>();
+    private Set<String> subscribedEntityIds = Set.of();
+    private volatile boolean entityStateSnapshotComplete;
 
     private final HomeAssistantRegistry registry = new HomeAssistantRegistry();
     private volatile @Nullable HomeAssistantConfig haConfig;
@@ -204,6 +206,8 @@ public class HassLinkBridgeHandler extends BaseBridgeHandler implements HomeAssi
         stopRegistryPolling();
         registry.clear();
         lastKnownStates.clear();
+        subscribedEntityIds = Set.of();
+        entityStateSnapshotComplete = false;
         imageCache.clear();
         haConfig = null;
         rawHaConfig = null;
@@ -282,9 +286,14 @@ public class HassLinkBridgeHandler extends BaseBridgeHandler implements HomeAssi
     }
 
     public void syncEntitySubscriptions() {
+        Set<String> desiredEntityIds = Set.copyOf(entityHandlers.keySet());
+        if (!subscribedEntityIds.equals(desiredEntityIds)) {
+            subscribedEntityIds = desiredEntityIds;
+            entityStateSnapshotComplete = false;
+        }
         HomeAssistantWebSocketClient localClient = this.client;
         if (localClient != null && localClient.isConnected()) {
-            localClient.updateEntitySubscriptions(Set.copyOf(entityHandlers.keySet()));
+            localClient.updateEntitySubscriptions(desiredEntityIds);
         }
     }
 
@@ -522,9 +531,15 @@ public class HassLinkBridgeHandler extends BaseBridgeHandler implements HomeAssi
         return lastKnownStates.get(entityId);
     }
 
+    public boolean isEntityStateSnapshotComplete() {
+        return entityStateSnapshotComplete;
+    }
+
     @Override
     public void onAuthenticated(String haVersion) {
         registry.clear();
+        subscribedEntityIds = Set.of();
+        entityStateSnapshotComplete = false;
         haConfig = null;
 
         Map<String, String> properties = editProperties();
@@ -582,6 +597,8 @@ public class HassLinkBridgeHandler extends BaseBridgeHandler implements HomeAssi
         for (EntityState state : entities) {
             cacheAndDispatchSnapshot(state);
         }
+        entityStateSnapshotComplete = true;
+        registeredDeviceHandlers.forEach(HassLinkDeviceHandler::onEntityStateSnapshotComplete);
     }
 
     @Override
@@ -659,6 +676,8 @@ public class HassLinkBridgeHandler extends BaseBridgeHandler implements HomeAssi
             // all of their entities never see a partially filled cache after a reconnect.
             syncWeatherForecastSubscriptions();
             snapshot.forEach(this::dispatchSnapshot);
+            entityStateSnapshotComplete = true;
+            registeredDeviceHandlers.forEach(HassLinkDeviceHandler::onEntityStateSnapshotComplete);
         }
 
         // Diffs represent live state changes and should use the normal update path, including trigger dispatch.

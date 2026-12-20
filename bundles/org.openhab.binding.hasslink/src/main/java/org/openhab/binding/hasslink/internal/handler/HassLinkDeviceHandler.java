@@ -212,6 +212,15 @@ public class HassLinkDeviceHandler extends BaseThingHandler {
     }
 
     /**
+     * Reconciles channels after the initial Home Assistant entity-state snapshot is complete.
+     */
+    public void onEntityStateSnapshotComplete() {
+        if (getCallback() != null) {
+            buildChannels(false);
+        }
+    }
+
+    /**
      * Called by {@link HassLinkBridgeHandler} after Home Assistant removed entities of this Thing from its state
      * machine, so the Thing status no longer counts their last states.
      */
@@ -252,8 +261,8 @@ public class HassLinkDeviceHandler extends BaseThingHandler {
         if (disposed || getCallback() == null) {
             return;
         }
-        // Fallback: If init was deferred due to missing initial state, attempt build once
-        if (!channelsInitialized) {
+        // Rebuild if initialization was deferred or this required entity is not mapped yet.
+        if (!channelsInitialized || !entityToChannelsMap.containsKey(entityState.entityId())) {
             buildChannels(false);
         }
 
@@ -376,10 +385,11 @@ public class HassLinkDeviceHandler extends BaseThingHandler {
 
             HassLinkDeviceConfiguration config = getConfigAs(HassLinkDeviceConfiguration.class);
             boolean hasDeviceId = config.deviceId instanceof String deviceId && !deviceId.isBlank();
+            boolean hasEntityIds = config.entityIds.stream().anyMatch(entityId -> !entityId.isBlank());
 
-            if (hasDeviceId && !bridgeHandler.isRegistryLoaded()) {
+            if ((hasDeviceId || hasEntityIds) && !bridgeHandler.isRegistryLoaded()) {
                 updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.CONFIGURATION_PENDING,
-                        "Waiting for Home Assistant device registry snapshot");
+                        "Waiting for Home Assistant registry snapshots");
                 return;
             }
 
@@ -428,13 +438,12 @@ public class HassLinkDeviceHandler extends BaseThingHandler {
 
             // 5. Build candidate channels for active configured entities
             if (!filteredEntityIds.isEmpty()) {
-                List<EntityState> allCandidateEntityStates = allCandidateEntityIds.stream() //
-                        .map(bridgeHandler::getCachedEntityState) //
-                        .filter(Objects::nonNull) //
-                        .toList();
-
                 // Defer if HA hasn't delivered state snapshots yet
-                if (allCandidateEntityStates.isEmpty()) {
+                Set<String> missingEntityStates = filteredEntityIds.stream()
+                        .filter(entityId -> bridgeHandler.getCachedEntityState(entityId) == null)
+                        .filter(entityId -> bridgeHandler.getRegistry().getEntity(entityId).isPresent())
+                        .collect(Collectors.toSet());
+                if (!bridgeHandler.isEntityStateSnapshotComplete() && !missingEntityStates.isEmpty()) {
                     if (modified) {
                         updateThing(builder.build());
                     }
@@ -446,6 +455,11 @@ public class HassLinkDeviceHandler extends BaseThingHandler {
                             "Waiting for Home Assistant entity states");
                     return;
                 }
+
+                List<EntityState> allCandidateEntityStates = allCandidateEntityIds.stream() //
+                        .map(bridgeHandler::getCachedEntityState) //
+                        .filter(Objects::nonNull) //
+                        .toList();
 
                 // Pass all candidate states to factory so prefix calculation runs on the full set
                 // so label prefix inference is consistent and not affected by filtering.
