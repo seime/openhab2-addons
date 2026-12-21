@@ -13,7 +13,10 @@
 package org.openhab.binding.hasslink.internal.handler;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -86,6 +89,23 @@ class HassLinkBridgeHandlerTest {
 
         assertNull(handler.getCachedEntityState("sensor.first"));
         verify(deviceHandler, times(1)).onEntityStatesRemoved();
+    }
+
+    @Test
+    void marksSnapshotIncompleteWhenConnectionIsLost() {
+        HassLinkBridgeHandler handler = createHandler();
+        EntityStateCompressedEvent snapshot = new EntityStateCompressedEvent();
+        snapshot.a = Map.of("sensor.first", state("on"));
+
+        handler.onCompressedEvent(snapshot);
+        assertTrue(handler.isEntityStateSnapshotComplete());
+        handler.onConnectionClosed("closed");
+        assertFalse(handler.isEntityStateSnapshotComplete());
+        assertNotNull(handler.getCachedEntityState("sensor.first"));
+
+        handler.onCompressedEvent(snapshot);
+        handler.onConnectionError("error");
+        assertFalse(handler.isEntityStateSnapshotComplete());
     }
 
     private static HassLinkBridgeHandler createHandler() {

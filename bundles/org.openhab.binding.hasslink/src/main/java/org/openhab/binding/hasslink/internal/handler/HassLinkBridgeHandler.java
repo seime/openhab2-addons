@@ -204,10 +204,12 @@ public class HassLinkBridgeHandler extends BaseBridgeHandler implements HomeAssi
 
     private void stopConnection() {
         stopRegistryPolling();
+        // Mark the snapshot incomplete before clearing the cache, so the device handlers never treat the empty cache
+        // as a complete snapshot.
+        entityStateSnapshotComplete = false;
         registry.clear();
         lastKnownStates.clear();
         subscribedEntityIds = Set.of();
-        entityStateSnapshotComplete = false;
         imageCache.clear();
         haConfig = null;
         rawHaConfig = null;
@@ -575,12 +577,18 @@ public class HassLinkBridgeHandler extends BaseBridgeHandler implements HomeAssi
 
     @Override
     public void onConnectionClosed(String reason) {
+        // Before the bridge goes offline: the cache keeps the last states until the next snapshot, and device
+        // handlers must not derive their status from them meanwhile.
+        entityStateSnapshotComplete = false;
         stopRegistryPolling();
         updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.COMMUNICATION_ERROR, reason);
     }
 
     @Override
     public void onConnectionError(String message) {
+        // Before the bridge goes offline: the cache keeps the last states until the next snapshot, and device
+        // handlers must not derive their status from them meanwhile.
+        entityStateSnapshotComplete = false;
         stopRegistryPolling();
         updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.COMMUNICATION_ERROR, message);
     }
@@ -593,6 +601,7 @@ public class HassLinkBridgeHandler extends BaseBridgeHandler implements HomeAssi
 
     @Override
     public void onEntitiesSnapshot(List<EntityState> entities) {
+        entityStateSnapshotComplete = false;
         lastKnownStates.clear();
         for (EntityState state : entities) {
             cacheAndDispatchSnapshot(state);
