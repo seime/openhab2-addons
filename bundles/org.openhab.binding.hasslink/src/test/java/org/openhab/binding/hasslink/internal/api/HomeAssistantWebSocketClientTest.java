@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -156,7 +157,7 @@ class HomeAssistantWebSocketClientTest {
         when(deviceHandler.getRequiredEntityIds()).thenReturn(Set.of("sensor.test"));
         bridgeHandler.registerDeviceHandler(deviceHandler);
         List<String> sentMessages = connect(client);
-        client.updateEntitySubscriptions(Set.of("sensor.test"));
+        client.updateEntitySubscriptions(Set.of("sensor.test"), 1);
         int subscriptionId = JsonParser.parseString(sentMessages.getLast()).getAsJsonObject().get("id").getAsInt();
 
         client.onWebSocketText(
@@ -233,16 +234,16 @@ class HomeAssistantWebSocketClientTest {
         HomeAssistantWebSocketClient client = new HomeAssistantWebSocketClient(mock(WebSocketClient.class), "token",
                 listener, mock(ScheduledExecutorService.class));
         List<String> sentMessages = connect(client);
-        client.updateEntitySubscriptions(Set.of("sensor.old"));
+        client.updateEntitySubscriptions(Set.of("sensor.old"), 1);
         int oldId = JsonParser.parseString(sentMessages.getLast()).getAsJsonObject().get("id").getAsInt();
-        client.updateEntitySubscriptions(Set.of("sensor.old", "sensor.new"));
+        client.updateEntitySubscriptions(Set.of("sensor.old", "sensor.new"), 2);
         int newId = JsonParser.parseString(sentMessages.getLast()).getAsJsonObject().get("id").getAsInt();
 
         // a snapshot of the replaced subscription that was already in flight
         client.onWebSocketText("""
                 {"type":"event","id":%d,"event":{"a":{"sensor.old":{"s":"on"}}}}
                 """.formatted(oldId));
-        verify(listener, never()).onInitialEntityStates(any(), any());
+        verify(listener, never()).onInitialEntityStates(anyLong(), any());
         verify(listener, never()).onCompressedEvent(any());
 
         client.onWebSocketText("""
@@ -251,8 +252,32 @@ class HomeAssistantWebSocketClientTest {
         client.onWebSocketText("""
                 {"type":"event","id":%d,"event":{"a":{"sensor.new":{"s":"off"}}}}
                 """.formatted(newId));
-        verify(listener).onInitialEntityStates(eq(Set.of("sensor.old", "sensor.new")), any());
+        verify(listener).onInitialEntityStates(eq(2L), any());
         verify(listener).onCompressedEvent(any());
+    }
+
+    @Test
+    void appliesOnlyNewerEntitySubscriptionRequests() {
+        HomeAssistantConnectionListener listener = mock(HomeAssistantConnectionListener.class);
+        HomeAssistantWebSocketClient client = new HomeAssistantWebSocketClient(mock(WebSocketClient.class), "token",
+                listener, mock(ScheduledExecutorService.class));
+        List<String> sentMessages = connect(client);
+        client.updateEntitySubscriptions(Set.of("sensor.first"), 3);
+        int sentCount = sentMessages.size();
+
+        // an older request arriving late, and a repeated one, change nothing
+        client.updateEntitySubscriptions(Set.of("sensor.second"), 2);
+        client.updateEntitySubscriptions(Set.of("sensor.first"), 3);
+        assertEquals(sentCount, sentMessages.size());
+
+        // a newer request for the same entities resubscribes, to get its own initial snapshot
+        client.updateEntitySubscriptions(Set.of("sensor.first"), 4);
+        int newId = JsonParser.parseString(sentMessages.getLast()).getAsJsonObject().get("id").getAsInt();
+        assertEquals(sentCount + 2, sentMessages.size());
+        client.onWebSocketText("""
+                {"type":"event","id":%d,"event":{"a":{"sensor.first":{"s":"on"}}}}
+                """.formatted(newId));
+        verify(listener).onInitialEntityStates(eq(4L), any());
     }
 
     private static List<String> connect(HomeAssistantWebSocketClient client) {

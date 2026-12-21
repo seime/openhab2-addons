@@ -12,6 +12,7 @@
  */
 package org.openhab.binding.hasslink.internal.handler;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -19,22 +20,29 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.lang.reflect.Field;
+import java.net.http.HttpHeaders;
+import java.net.http.HttpResponse;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.junit.jupiter.api.Test;
 import org.openhab.binding.hasslink.internal.api.dto.CompressedEntityState;
 import org.openhab.binding.hasslink.internal.api.dto.EntityStateCompressedEvent;
 import org.openhab.core.io.net.http.WebSocketFactory;
+import org.openhab.core.library.types.RawType;
 import org.openhab.core.thing.Bridge;
 import org.openhab.core.thing.binding.ThingHandlerCallback;
 
@@ -47,7 +55,7 @@ import org.openhab.core.thing.binding.ThingHandlerCallback;
 class HassLinkBridgeHandlerTest {
 
     @Test
-    void cachesWholeSnapshotBeforeDispatchingIt() {
+    void cachesWholeSnapshotBeforeDispatchingIt() throws ReflectiveOperationException {
         Bridge bridge = mock(Bridge.class);
         when(bridge.getProperties()).thenReturn(Map.of());
         HassLinkBridgeHandler handler = new HassLinkBridgeHandler(bridge, mock(WebSocketFactory.class));
@@ -68,20 +76,20 @@ class HassLinkBridgeHandlerTest {
         snapshot.put("sensor.second", unavailable());
         EntityStateCompressedEvent event = new EntityStateCompressedEvent();
         event.a = snapshot;
-        handler.onInitialEntityStates(Set.of("sensor.first", "sensor.second"), event);
+        handler.onInitialEntityStates(subscriptionRequestId(handler), event);
 
         assertEquals(List.of(true, true), allCachedAtDispatch);
     }
 
     @Test
-    void notifiesDeviceHandlersAboutRemovedEntities() {
+    void notifiesDeviceHandlersAboutRemovedEntities() throws ReflectiveOperationException {
         HassLinkBridgeHandler handler = createHandler();
         HassLinkDeviceHandler deviceHandler = mock(HassLinkDeviceHandler.class);
         when(deviceHandler.getRequiredEntityIds()).thenReturn(Set.of("sensor.first", "sensor.second"));
         handler.registerDeviceHandler(deviceHandler);
         EntityStateCompressedEvent snapshot = new EntityStateCompressedEvent();
         snapshot.a = Map.of("sensor.first", state("21.5"), "sensor.second", unavailable());
-        handler.onInitialEntityStates(Set.of("sensor.first", "sensor.second"), snapshot);
+        handler.onInitialEntityStates(subscriptionRequestId(handler), snapshot);
 
         EntityStateCompressedEvent removal = new EntityStateCompressedEvent();
         removal.r = List.of("sensor.first", "sensor.second");
@@ -92,44 +100,96 @@ class HassLinkBridgeHandlerTest {
     }
 
     @Test
-    void marksSnapshotIncompleteWhenConnectionIsLost() {
+    void marksSnapshotIncompleteWhenConnectionIsLost() throws ReflectiveOperationException {
         HassLinkBridgeHandler handler = createHandler();
         registerDeviceHandler(handler, Set.of("sensor.first"));
         EntityStateCompressedEvent snapshot = new EntityStateCompressedEvent();
         snapshot.a = Map.of("sensor.first", state("on"));
 
-        handler.onInitialEntityStates(Set.of("sensor.first"), snapshot);
+        handler.onInitialEntityStates(subscriptionRequestId(handler), snapshot);
         assertTrue(handler.isEntityStateSnapshotComplete());
         handler.onConnectionClosed("closed");
         assertFalse(handler.isEntityStateSnapshotComplete());
         assertNotNull(handler.getCachedEntityState("sensor.first"));
 
-        handler.onInitialEntityStates(Set.of("sensor.first"), snapshot);
+        handler.onInitialEntityStates(subscriptionRequestId(handler), snapshot);
         handler.onConnectionError("error");
         assertFalse(handler.isEntityStateSnapshotComplete());
     }
 
     @Test
-    void ignoresSnapshotOfReplacedSubscription() {
+    void ignoresSnapshotOfReplacedSubscription() throws ReflectiveOperationException {
         HassLinkBridgeHandler handler = createHandler();
-        registerDeviceHandler(handler, Set.of("sensor.first", "sensor.second"));
+        HassLinkDeviceHandler deviceHandler = registerDeviceHandler(handler, Set.of("sensor.first"));
+        long oldRequestId = subscriptionRequestId(handler);
+        when(deviceHandler.getRequiredEntityIds()).thenReturn(Set.of("sensor.first", "sensor.second"));
+        handler.registerDeviceHandler(deviceHandler);
         EntityStateCompressedEvent oldSnapshot = new EntityStateCompressedEvent();
         oldSnapshot.a = Map.of("sensor.first", state("on"));
 
         // the subscription for sensor.first alone has been replaced by one for both entities
-        handler.onInitialEntityStates(Set.of("sensor.first"), oldSnapshot);
+        handler.onInitialEntityStates(oldRequestId, oldSnapshot);
 
         assertFalse(handler.isEntityStateSnapshotComplete());
         assertNull(handler.getCachedEntityState("sensor.first"));
     }
 
     @Test
-    void initialSnapshotEvictsRequestedEntitiesItOmits() {
+    void ignoresSnapshotOfReplacedSubscriptionForTheSameEntities() throws ReflectiveOperationException {
+        HassLinkBridgeHandler handler = createHandler();
+        HassLinkDeviceHandler deviceHandler = registerDeviceHandler(handler, Set.of("sensor.first"));
+        long oldRequestId = subscriptionRequestId(handler);
+        // the entities change and change back before the first subscription's snapshot arrives
+        when(deviceHandler.getRequiredEntityIds()).thenReturn(Set.of("sensor.first", "sensor.second"));
+        handler.registerDeviceHandler(deviceHandler);
+        when(deviceHandler.getRequiredEntityIds()).thenReturn(Set.of("sensor.first"));
+        handler.registerDeviceHandler(deviceHandler);
+        EntityStateCompressedEvent oldSnapshot = new EntityStateCompressedEvent();
+        oldSnapshot.a = Map.of("sensor.first", state("off"));
+
+        handler.onInitialEntityStates(oldRequestId, oldSnapshot);
+
+        assertFalse(handler.isEntityStateSnapshotComplete());
+        assertNull(handler.getCachedEntityState("sensor.first"));
+
+        EntityStateCompressedEvent snapshot = new EntityStateCompressedEvent();
+        snapshot.a = Map.of("sensor.first", state("on"));
+        handler.onInitialEntityStates(subscriptionRequestId(handler), snapshot);
+        assertTrue(handler.isEntityStateSnapshotComplete());
+    }
+
+    @Test
+    void cachesOnlyTheResponseOfTheLatestImageRequest() throws ReflectiveOperationException {
+        HassLinkBridgeHandler handler = spy(createHandler());
+        Field restBaseUri = HassLinkBridgeHandler.class.getDeclaredField("restBaseUri");
+        restBaseUri.setAccessible(true);
+        restBaseUri.set(handler, "http://homeassistant.local:8123");
+        CompletableFuture<HttpResponse<byte[]>> olderResponse = new CompletableFuture<>();
+        CompletableFuture<HttpResponse<byte[]>> newerResponse = new CompletableFuture<>();
+        doReturn(olderResponse, newerResponse).when(handler).sendImageRequest(any());
+        String source = "/api/camera_proxy/camera.door";
+
+        // a camera serving a new frame at the same URL, with an unchanged image_last_updated
+        handler.fetchImage(source, "2026-12-21T08:00:00", image -> {
+        });
+        handler.fetchImage(source, "2026-12-21T08:00:00", image -> {
+        });
+        newerResponse.complete(imageResponse(new byte[] { 2 }));
+        olderResponse.complete(imageResponse(new byte[] { 1 }));
+        List<RawType> served = new ArrayList<>();
+        handler.fetchImage(source, "2026-12-21T08:00:00", served::add);
+
+        assertEquals(1, served.size());
+        assertArrayEquals(new byte[] { 2 }, served.getFirst().getBytes());
+    }
+
+    @Test
+    void initialSnapshotEvictsRequestedEntitiesItOmits() throws ReflectiveOperationException {
         HassLinkBridgeHandler handler = createHandler();
         HassLinkDeviceHandler deviceHandler = registerDeviceHandler(handler, Set.of("sensor.first", "sensor.second"));
         EntityStateCompressedEvent snapshot = new EntityStateCompressedEvent();
         snapshot.a = Map.of("sensor.first", unavailable(), "sensor.second", state("on"));
-        handler.onInitialEntityStates(Set.of("sensor.first", "sensor.second"), snapshot);
+        handler.onInitialEntityStates(subscriptionRequestId(handler), snapshot);
         assertNotNull(handler.getCachedEntityState("sensor.second"));
 
         // sensor.second is unsubscribed, removed in Home Assistant meanwhile, and subscribed again
@@ -139,7 +199,7 @@ class HassLinkBridgeHandlerTest {
         handler.registerDeviceHandler(deviceHandler);
         EntityStateCompressedEvent newSnapshot = new EntityStateCompressedEvent();
         newSnapshot.a = Map.of("sensor.first", unavailable());
-        handler.onInitialEntityStates(Set.of("sensor.first", "sensor.second"), newSnapshot);
+        handler.onInitialEntityStates(subscriptionRequestId(handler), newSnapshot);
 
         assertTrue(handler.isEntityStateSnapshotComplete());
         assertNull(handler.getCachedEntityState("sensor.second"));
@@ -151,6 +211,22 @@ class HassLinkBridgeHandlerTest {
         when(deviceHandler.getRequiredEntityIds()).thenReturn(entityIds);
         handler.registerDeviceHandler(deviceHandler);
         return deviceHandler;
+    }
+
+    private static long subscriptionRequestId(HassLinkBridgeHandler handler) throws ReflectiveOperationException {
+        Field field = HassLinkBridgeHandler.class.getDeclaredField("entitySubscriptionRequestId");
+        field.setAccessible(true);
+        return field.getLong(handler);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static HttpResponse<byte[]> imageResponse(byte[] body) {
+        HttpResponse<byte[]> response = mock(HttpResponse.class);
+        when(response.statusCode()).thenReturn(200);
+        when(response.body()).thenReturn(body);
+        when(response.headers())
+                .thenReturn(HttpHeaders.of(Map.of("Content-Type", List.of("image/png")), (a, b) -> true));
+        return response;
     }
 
     private static HassLinkBridgeHandler createHandler() {

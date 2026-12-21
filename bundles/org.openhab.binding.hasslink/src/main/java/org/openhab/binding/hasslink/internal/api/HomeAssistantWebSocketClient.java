@@ -122,15 +122,16 @@ public class HomeAssistantWebSocketClient implements WebSocketListener {
     private @Nullable Future<?> sessionFuture;
     private @Nullable ScheduledFuture<?> reconnectFuture;
 
-    private final Set<String> subscribedEntityIds = ConcurrentHashMap.newKeySet();
     private volatile int activeSubscriptionId = -1;
+    // Guarded by lifecycleLock
+    private long latestEntitySubscriptionRequestId = -1;
     private volatile @Nullable EntitySubscription entitySubscription;
 
     /**
-     * The active {@code subscribe_entities} subscription: its message ID, the entity IDs it requested, and whether its
-     * initial snapshot is still outstanding.
+     * The active {@code subscribe_entities} subscription: its message ID, the ID of the request it was made for, and
+     * whether its initial snapshot is still outstanding.
      */
-    private record EntitySubscription(int id, Set<String> entityIds, AtomicBoolean initialStatesPending) {
+    private record EntitySubscription(int id, long requestId, AtomicBoolean initialStatesPending) {
     }
 
     private record ForecastSubscription(String entityId, String forecastType) {
@@ -293,27 +294,23 @@ public class HomeAssistantWebSocketClient implements WebSocketListener {
 
     /**
      * Updates the active subscription on Home Assistant to match the supplied set of entity IDs.
+     *
+     * @param entityIds the entity IDs to subscribe to; empty to unsubscribe
+     * @param requestId identifies the request: it is passed back with the initial snapshot of the subscription. A
+     *            request with a lower ID than one already applied is ignored, and a new ID resubscribes even for the
+     *            same entity IDs, so that its initial snapshot is sent.
      */
-    public void updateEntitySubscriptions(Set<String> entityIds) {
+    public void updateEntitySubscriptions(Set<String> entityIds, long requestId) {
         synchronized (lifecycleLock) {
             if (!isConnected()) {
                 return;
             }
-
-            if (entityIds.isEmpty()) {
-                if (activeSubscriptionId != -1) {
-                    int subscriptionId = activeSubscriptionId;
-                    sendCommandWithId(id -> new UnsubscribeEventsCommand(id, subscriptionId));
-                    activeSubscriptionId = -1;
-                    entitySubscription = null;
-                }
-                subscribedEntityIds.clear();
+            // Requests can come from several threads and arrive out of order: never go back to an older one.
+            if (requestId < latestEntitySubscriptionRequestId || (requestId == latestEntitySubscriptionRequestId
+                    && (entityIds.isEmpty() || activeSubscriptionId != -1))) {
                 return;
             }
-
-            if (subscribedEntityIds.equals(entityIds) && activeSubscriptionId != -1) {
-                return;
-            }
+            latestEntitySubscriptionRequestId = requestId;
 
             if (activeSubscriptionId != -1) {
                 int subscriptionId = activeSubscriptionId;
@@ -321,13 +318,14 @@ public class HomeAssistantWebSocketClient implements WebSocketListener {
                 activeSubscriptionId = -1;
                 entitySubscription = null;
             }
+            if (entityIds.isEmpty()) {
+                return;
+            }
 
             sendCommandWithId(id -> new SubscribeEntitiesCommand(id, entityIds), id -> {
                 pendingSubscribeId = id;
                 activeSubscriptionId = id;
-                entitySubscription = new EntitySubscription(id, Set.copyOf(entityIds), new AtomicBoolean(true));
-                subscribedEntityIds.clear();
-                subscribedEntityIds.addAll(entityIds);
+                entitySubscription = new EntitySubscription(id, requestId, new AtomicBoolean(true));
             });
         }
     }
@@ -494,7 +492,7 @@ public class HomeAssistantWebSocketClient implements WebSocketListener {
             EntityStateCompressedEvent compressedEvent = gson.fromJson(eventObj, EntityStateCompressedEvent.class);
             if (compressedEvent != null) {
                 if (compressedEvent.a != null && subscription.initialStatesPending().compareAndSet(true, false)) {
-                    listener.onInitialEntityStates(subscription.entityIds(), compressedEvent);
+                    listener.onInitialEntityStates(subscription.requestId(), compressedEvent);
                 } else {
                     listener.onCompressedEvent(compressedEvent);
                 }
@@ -536,7 +534,6 @@ public class HomeAssistantWebSocketClient implements WebSocketListener {
 
         activeSubscriptionId = -1;
         entitySubscription = null;
-        subscribedEntityIds.clear();
         activeForecastSubscriptions.clear();
         forecastSubscriptionsById.clear();
 

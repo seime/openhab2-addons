@@ -54,6 +54,7 @@ import org.openhab.core.thing.binding.ThingHandlerCallback;
 import org.openhab.core.thing.binding.builder.ChannelBuilder;
 import org.openhab.core.thing.binding.builder.ThingBuilder;
 import org.openhab.core.thing.binding.builder.ThingStatusInfoBuilder;
+import org.openhab.core.thing.internal.ThingImpl;
 import org.openhab.core.thing.type.ChannelKind;
 import org.openhab.core.types.RefreshType;
 import org.openhab.core.types.State;
@@ -380,6 +381,45 @@ class HassLinkDeviceHandlerTest {
         fixture.mappings.put(ENTITY_ID, Set.of(new ChannelUID(fixture.channelUID.getThingUID(), "other")));
         fixture.mappings.put("image.other", Set.of(fixture.channelUID));
         fixture.restoreMappings();
+        pendingFetches.getFirst().accept(image);
+
+        verify(fixture.callback, never()).stateUpdated(fixture.channelUID, image);
+    }
+
+    @Test
+    void dropsImageOfEntityRemovedBeforeFetchCompletes() throws ReflectiveOperationException {
+        HandlerFixture fixture = new HandlerFixture(ChannelKind.STATE);
+        when(fixture.callback.isChannelLinked(fixture.channelUID)).thenReturn(true);
+        when(fixture.bridgeHandler.getEntityType(any(EntityState.class))).thenReturn(new ImageEntity());
+        List<Consumer<RawType>> pendingFetches = new ArrayList<>();
+        doAnswer(invocation -> pendingFetches.add(invocation.getArgument(2))).when(fixture.bridgeHandler)
+                .fetchImage(any(String.class), any(), any());
+        RawType image = new RawType(new byte[] { 1 }, "image/png");
+        fixture.handler.onEntityStateUpdate(fixture.cache(new EntityState(ENTITY_ID, "/api/image_proxy/1", Map.of())));
+
+        when(fixture.bridgeHandler.getCachedEntityState(ENTITY_ID)).thenReturn(null);
+        fixture.handler.onEntityStatesRemoved();
+        pendingFetches.getFirst().accept(image);
+
+        verify(fixture.callback, never()).stateUpdated(fixture.channelUID, image);
+    }
+
+    @Test
+    void dropsImageForChannelConfiguredForAnotherEntityBeforeMappingIsUpdated() throws ReflectiveOperationException {
+        HandlerFixture fixture = new HandlerFixture(ChannelKind.STATE);
+        when(fixture.callback.isChannelLinked(fixture.channelUID)).thenReturn(true);
+        when(fixture.bridgeHandler.getEntityType(any(EntityState.class))).thenReturn(new ImageEntity());
+        List<Consumer<RawType>> pendingFetches = new ArrayList<>();
+        doAnswer(invocation -> pendingFetches.add(invocation.getArgument(2))).when(fixture.bridgeHandler)
+                .fetchImage(any(String.class), any(), any());
+        RawType image = new RawType(new byte[] { 1 }, "image/png");
+        fixture.handler.onEntityStateUpdate(fixture.cache(new EntityState(ENTITY_ID, "/api/image_proxy/1", Map.of())));
+
+        // the rebuilt Thing assigns the channel to another entity; the mapping still lists it under the old one
+        Configuration configuration = new Configuration();
+        configuration.put(HassLinkDeviceHandler.CONFIG_ENTITY_ID, "image.other");
+        ((ThingImpl) fixture.thing).setChannels(List.of(ChannelBuilder.create(fixture.channelUID)
+                .withKind(ChannelKind.STATE).withConfiguration(configuration).build()));
         pendingFetches.getFirst().accept(image);
 
         verify(fixture.callback, never()).stateUpdated(fixture.channelUID, image);
