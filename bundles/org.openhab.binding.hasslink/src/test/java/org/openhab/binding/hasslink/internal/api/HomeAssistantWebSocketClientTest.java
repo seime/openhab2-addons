@@ -17,11 +17,13 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -41,6 +43,7 @@ import org.eclipse.jetty.websocket.api.Session;
 import org.eclipse.jetty.websocket.client.WebSocketClient;
 import org.junit.jupiter.api.Test;
 import org.openhab.binding.hasslink.internal.handler.HassLinkBridgeHandler;
+import org.openhab.binding.hasslink.internal.handler.HassLinkDeviceHandler;
 import org.openhab.core.io.net.http.WebSocketFactory;
 import org.openhab.core.thing.Bridge;
 
@@ -149,16 +152,24 @@ class HomeAssistantWebSocketClientTest {
                 mock(WebSocketFactory.class));
         HomeAssistantWebSocketClient client = new HomeAssistantWebSocketClient(mock(WebSocketClient.class), "token",
                 bridgeHandler, mock(ScheduledExecutorService.class));
+        HassLinkDeviceHandler deviceHandler = mock(HassLinkDeviceHandler.class);
+        when(deviceHandler.getRequiredEntityIds()).thenReturn(Set.of("sensor.test"));
+        bridgeHandler.registerDeviceHandler(deviceHandler);
+        List<String> sentMessages = connect(client);
+        client.updateEntitySubscriptions(Set.of("sensor.test"));
+        int subscriptionId = JsonParser.parseString(sentMessages.getLast()).getAsJsonObject().get("id").getAsInt();
 
+        client.onWebSocketText(
+                """
+                        {"type":"event","id":%d,"event":{"a":{"sensor.test":{"s":"on","a":{"source":"mqtt","friendly_name":"Test"}}}}}
+                        """
+                        .formatted(subscriptionId));
         client.onWebSocketText("""
-                {"type":"event","event":{"a":{"sensor.test":{"s":"on","a":{"source":"mqtt","friendly_name":"Test"}}}}}
-                """);
+                {"type":"event","id":%d,"event":{"c":{"sensor.test":{"-":{"a":["source"]}}}}}
+                """.formatted(subscriptionId));
         client.onWebSocketText("""
-                {"type":"event","event":{"c":{"sensor.test":{"-":{"a":["source"]}}}}}
-                """);
-        client.onWebSocketText("""
-                {"type":"event","event":{"c":{"sensor.test":{"+":{"s":"off"}}}}}
-                """);
+                {"type":"event","id":%d,"event":{"c":{"sensor.test":{"+":{"s":"off"}}}}}
+                """.formatted(subscriptionId));
 
         var cachedState = bridgeHandler.getCachedEntityState("sensor.test");
         assertNotNull(cachedState);
@@ -214,5 +225,51 @@ class HomeAssistantWebSocketClientTest {
             Thread.yield();
         } while (System.nanoTime() < deadline);
         return state;
+    }
+
+    @Test
+    void routesOnlyEventsOfTheActiveEntitySubscription() {
+        HomeAssistantConnectionListener listener = mock(HomeAssistantConnectionListener.class);
+        HomeAssistantWebSocketClient client = new HomeAssistantWebSocketClient(mock(WebSocketClient.class), "token",
+                listener, mock(ScheduledExecutorService.class));
+        List<String> sentMessages = connect(client);
+        client.updateEntitySubscriptions(Set.of("sensor.old"));
+        int oldId = JsonParser.parseString(sentMessages.getLast()).getAsJsonObject().get("id").getAsInt();
+        client.updateEntitySubscriptions(Set.of("sensor.old", "sensor.new"));
+        int newId = JsonParser.parseString(sentMessages.getLast()).getAsJsonObject().get("id").getAsInt();
+
+        // a snapshot of the replaced subscription that was already in flight
+        client.onWebSocketText("""
+                {"type":"event","id":%d,"event":{"a":{"sensor.old":{"s":"on"}}}}
+                """.formatted(oldId));
+        verify(listener, never()).onInitialEntityStates(any(), any());
+        verify(listener, never()).onCompressedEvent(any());
+
+        client.onWebSocketText("""
+                {"type":"event","id":%d,"event":{"a":{"sensor.old":{"s":"on"}}}}
+                """.formatted(newId));
+        client.onWebSocketText("""
+                {"type":"event","id":%d,"event":{"a":{"sensor.new":{"s":"off"}}}}
+                """.formatted(newId));
+        verify(listener).onInitialEntityStates(eq(Set.of("sensor.old", "sensor.new")), any());
+        verify(listener).onCompressedEvent(any());
+    }
+
+    private static List<String> connect(HomeAssistantWebSocketClient client) {
+        Session session = mock(Session.class);
+        RemoteEndpoint remote = mock(RemoteEndpoint.class);
+        when(session.getRemote()).thenReturn(remote);
+        when(session.isOpen()).thenReturn(true);
+        List<String> sentMessages = new CopyOnWriteArrayList<>();
+        try {
+            doAnswer(invocation -> {
+                sentMessages.add(invocation.getArgument(0));
+                return null;
+            }).when(remote).sendString(anyString());
+        } catch (java.io.IOException e) {
+            throw new AssertionError(e);
+        }
+        client.onWebSocketConnect(session);
+        return sentMessages;
     }
 }

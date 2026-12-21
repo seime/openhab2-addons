@@ -344,6 +344,47 @@ class HassLinkDeviceHandlerTest {
         verify(fixture.callback, never()).stateUpdated(fixture.channelUID, olderImage);
     }
 
+    @Test
+    void dropsImageOfOlderEqualStateThatCompletesLast() throws ReflectiveOperationException {
+        HandlerFixture fixture = new HandlerFixture(ChannelKind.STATE);
+        when(fixture.callback.isChannelLinked(fixture.channelUID)).thenReturn(true);
+        when(fixture.bridgeHandler.getEntityType(any(EntityState.class))).thenReturn(new ImageEntity());
+        List<Consumer<RawType>> pendingFetches = new ArrayList<>();
+        doAnswer(invocation -> pendingFetches.add(invocation.getArgument(2))).when(fixture.bridgeHandler)
+                .fetchImage(any(String.class), any(), any());
+        RawType olderImage = new RawType(new byte[] { 1 }, "image/png");
+        RawType newerImage = new RawType(new byte[] { 2 }, "image/png");
+
+        // a camera serving a new frame at the same URL, with unchanged state and attributes
+        fixture.handler.onEntityStateUpdate(fixture.cache(new EntityState(ENTITY_ID, "/api/camera_proxy/1", Map.of())));
+        fixture.handler.onEntityStateUpdate(fixture.cache(new EntityState(ENTITY_ID, "/api/camera_proxy/1", Map.of())));
+        pendingFetches.get(1).accept(newerImage);
+        pendingFetches.get(0).accept(olderImage);
+
+        verify(fixture.callback).stateUpdated(fixture.channelUID, newerImage);
+        verify(fixture.callback, never()).stateUpdated(fixture.channelUID, olderImage);
+    }
+
+    @Test
+    void dropsImageForChannelRemappedToAnotherEntity() throws ReflectiveOperationException {
+        HandlerFixture fixture = new HandlerFixture(ChannelKind.STATE);
+        when(fixture.callback.isChannelLinked(fixture.channelUID)).thenReturn(true);
+        when(fixture.bridgeHandler.getEntityType(any(EntityState.class))).thenReturn(new ImageEntity());
+        List<Consumer<RawType>> pendingFetches = new ArrayList<>();
+        doAnswer(invocation -> pendingFetches.add(invocation.getArgument(2))).when(fixture.bridgeHandler)
+                .fetchImage(any(String.class), any(), any());
+        RawType image = new RawType(new byte[] { 1 }, "image/png");
+        fixture.handler.onEntityStateUpdate(fixture.cache(new EntityState(ENTITY_ID, "/api/image_proxy/1", Map.of())));
+
+        // the channel now belongs to another entity, while the entity remains mapped to another channel
+        fixture.mappings.put(ENTITY_ID, Set.of(new ChannelUID(fixture.channelUID.getThingUID(), "other")));
+        fixture.mappings.put("image.other", Set.of(fixture.channelUID));
+        fixture.restoreMappings();
+        pendingFetches.getFirst().accept(image);
+
+        verify(fixture.callback, never()).stateUpdated(fixture.channelUID, image);
+    }
+
     private static final class HandlerFixture {
         private final Thing thing;
         private final ChannelUID channelUID;
