@@ -258,6 +258,7 @@ public abstract class HomekitBaseAccessoryHandler extends BaseThingHandler imple
             transport = ipTransport;
             ipTransport = null;
             transportEndpoint = null;
+            rwService = null;
             sessionGeneration++;
             endpointChangeDeferred = false;
             connectionAttemptDeferred = false;
@@ -275,7 +276,6 @@ public abstract class HomekitBaseAccessoryHandler extends BaseThingHandler imple
         // see https://github.com/openhab/openhab-addons/issues/19979 => ensure the state is fully reset
         // on dispose() in case initialize() is subsequently called again on the same handler instance
         accessoryId = null;
-        rwService = null;
         isConfigured = false;
         connectionAttemptDelay = MIN_CONNECTION_ATTEMPT_DELAY_SECONDS;
         throttler.reset();
@@ -337,7 +337,6 @@ public abstract class HomekitBaseAccessoryHandler extends BaseThingHandler imple
      * @see <a href="https://datatracker.ietf.org/doc/html/draft-ietf-homekit-http">HomeKit HTTP</a>
      */
     private boolean fetchAccessories(IpTransport transport) {
-        int generation = sessionGeneration;
         try {
             accessories.clear();
             String json = throttler.call(
@@ -352,7 +351,11 @@ public abstract class HomekitBaseAccessoryHandler extends BaseThingHandler imple
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt(); // shutting down; restore interrupt flag and do nothing
         } catch (Exception e) {
-            onCommunicationError(e, I18N_SUFFIX_ACCESSORY_FETCH_ERROR, generation);
+            boolean replaced;
+            synchronized (connectionLock) {
+                replaced = !transport.equals(ipTransport);
+            }
+            onCommunicationError(replaced ? new ReplacedSessionException(e) : e, I18N_SUFFIX_ACCESSORY_FETCH_ERROR);
         }
         return false;
     }
@@ -550,6 +553,9 @@ public abstract class HomekitBaseAccessoryHandler extends BaseThingHandler imple
                     keyStore.getControllerKey(), accessoryKey);
 
             synchronized (connectionLock) {
+                if (isStale()) {
+                    return false; // disposed meanwhile; leave the upgrade state of the next lifecycle alone
+                }
                 sessionUpgradeInProgress.set(true);
                 if (connectionAttemptTask instanceof ScheduledFuture<?> task) {
                     task.cancel(false); // the running task must finish, but cancel future attempts
@@ -1106,13 +1112,12 @@ public abstract class HomekitBaseAccessoryHandler extends BaseThingHandler imple
             bridgeHandler.enableEvents(enable);
             return;
         }
-        int generation = sessionGeneration;
         try {
             enableEventsOrThrow(enable);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt(); // shutting down; restore interrupt flag and do nothing
         } catch (Exception e) {
-            onCommunicationError(e, I18N_SUFFIX_EVENT_SUBSCRIBE_ERROR, generation);
+            onCommunicationError(e, I18N_SUFFIX_EVENT_SUBSCRIBE_ERROR);
         }
     }
 
@@ -1141,11 +1146,11 @@ public abstract class HomekitBaseAccessoryHandler extends BaseThingHandler imple
         if (service.characteristics.isEmpty()) {
             return;
         }
-        final CharacteristicReadWriteClient rwService = this.rwService;
-        if (rwService == null) {
+        RequestSession session = requestSession();
+        if (session == null) {
             throw new IllegalStateException("Read/write service not initialized");
         }
-        throttler.call(() -> rwService.writeCharacteristics(GSON.toJson(service)));
+        request(session, () -> session.client().writeCharacteristics(GSON.toJson(service)));
         logger.debug("{} eventing {}abled for {} channels", thing.getUID(), enable ? "en" : "dis",
                 service.characteristics.size());
     }
@@ -1160,18 +1165,17 @@ public abstract class HomekitBaseAccessoryHandler extends BaseThingHandler imple
         if (queries.isEmpty()) {
             return;
         }
-        int generation = sessionGeneration;
-        final CharacteristicReadWriteClient rwService = this.rwService;
-        if (rwService == null) {
+        RequestSession session = requestSession();
+        if (session == null) {
             return; // not connected; a reconnection attempt is already scheduled
         }
         try {
-            String json = throttler.call(() -> rwService.readCharacteristics(String.join(",", queries)));
+            String json = request(session, () -> session.client().readCharacteristics(String.join(",", queries)));
             onEvent(json);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt(); // shutting down; restore interrupt flag and do nothing
         } catch (Exception e) {
-            onCommunicationError(e, I18N_SUFFIX_POLLING_ERROR, generation);
+            onCommunicationError(e, I18N_SUFFIX_POLLING_ERROR);
         }
     }
 
@@ -1304,13 +1308,11 @@ public abstract class HomekitBaseAccessoryHandler extends BaseThingHandler imple
      * @throws IllegalStateException if the read/write service is not initialized
      */
     protected String readCharacteristics(String query) throws Exception {
-        CharacteristicReadWriteClient rwService = getBridge() instanceof Bridge bridge
-                && bridge.getHandler() instanceof HomekitBridgeHandler bridgeHandler ? bridgeHandler.getRwService()
-                        : getRwService();
-        if (rwService == null) {
+        RequestSession session = requestSession();
+        if (session == null) {
             throw new IllegalStateException("Read/write service not initialized");
         }
-        return throttler.call(() -> rwService.readCharacteristics(query));
+        return request(session, () -> session.client().readCharacteristics(query));
     }
 
     /**
@@ -1326,13 +1328,11 @@ public abstract class HomekitBaseAccessoryHandler extends BaseThingHandler imple
      * @throws IllegalStateException if the read/write service is not initialized
      */
     protected String writeCharacteristics(String json) throws Exception {
-        CharacteristicReadWriteClient rwService = getBridge() instanceof Bridge bridge
-                && bridge.getHandler() instanceof HomekitBridgeHandler bridgeHandler ? bridgeHandler.getRwService()
-                        : getRwService();
-        if (rwService == null) {
+        RequestSession session = requestSession();
+        if (session == null) {
             throw new IllegalStateException("Read/write service not initialized");
         }
-        return throttler.call(() -> rwService.writeCharacteristics(json));
+        return request(session, () -> session.client().writeCharacteristics(json));
     }
 
     /**
@@ -1415,15 +1415,16 @@ public abstract class HomekitBaseAccessoryHandler extends BaseThingHandler imple
      * @param exception the communication exception that was thrown
      * @param i18nSuffix suffix of an i18n identifier; for example "event subscribe error" which gets
      *            expanded to the i18n text id "error.event-subscribe-error" for the UI
-     * @param generation the {@link #sessionGeneration()} when the failed request was started; a failure on a session
-     *            that has been replaced meanwhile is ignored, as the reconnect that replaced it is under way
+     *            A {@link ReplacedSessionException} is ignored, as the reconnect that replaced the session is under
+     *            way.
      */
-    protected void onCommunicationError(Exception exception, String i18nSuffix, int generation) {
-        String message = exception.toString();
-        if (generation != sessionGeneration()) {
-            logger.debug("{} {} {} on a replaced session; ignored", thing.getUID(), i18nSuffix, message);
+    protected void onCommunicationError(Exception exception, String i18nSuffix) {
+        if (exception instanceof ReplacedSessionException replaced) {
+            logger.debug("{} {} {} on a replaced session; ignored", thing.getUID(), i18nSuffix,
+                    String.valueOf(replaced.getCause()));
             return;
         }
+        String message = exception.toString();
         logger.debug("{} {} {}, reconnecting..", thing.getUID(), i18nSuffix, message);
         if (logger.isTraceEnabled()) {
             try (StringWriter sw = new StringWriter(); PrintWriter pw = new PrintWriter(sw)) {
@@ -1438,14 +1439,55 @@ public abstract class HomekitBaseAccessoryHandler extends BaseThingHandler imple
     }
 
     /**
-     * Returns the generation of the session that requests are sent on: that of the bridge for a bridged accessory.
+     * Returns the client of the session that requests are sent on, with that session's generation: the bridge's
+     * for a bridged accessory. Both are taken under one lock, so that the generation is the client's own.
+     *
+     * @return the request session, or null if there is no session
      */
-    protected int sessionGeneration() {
-        if (isBridgedAccessory && getBridge() instanceof Bridge bridge
-                && bridge.getHandler() instanceof HomekitBaseAccessoryHandler bridgeHandler) {
-            return bridgeHandler.sessionGeneration();
+    private @Nullable RequestSession requestSession() {
+        if (getBridge() instanceof Bridge bridge && bridge.getHandler() instanceof HomekitBridgeHandler bridgeHandler) {
+            HomekitBaseAccessoryHandler owner = bridgeHandler;
+            return owner.requestSession();
         }
-        return sessionGeneration;
+        synchronized (connectionLock) {
+            CharacteristicReadWriteClient client = rwService;
+            return client == null ? null : new RequestSession(client, sessionGeneration, this);
+        }
+    }
+
+    /**
+     * Sends a request on the given session. A failure after the session has been replaced is thrown as a
+     * {@link ReplacedSessionException}, so that it is not reported against the session that replaced it.
+     */
+    private String request(RequestSession session, Callable<String> request) throws Exception {
+        try {
+            return throttler.call(request);
+        } catch (InterruptedException e) {
+            throw e;
+        } catch (Exception e) {
+            if (session.owner().sessionGeneration != session.generation()) {
+                throw new ReplacedSessionException(e);
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * The client of a session, the generation of that session, and the handler that owns the connection.
+     */
+    private record RequestSession(CharacteristicReadWriteClient client, int generation,
+            HomekitBaseAccessoryHandler owner) {
+    }
+
+    /**
+     * A request failed on a session that has been replaced since.
+     */
+    protected static class ReplacedSessionException extends Exception {
+        private static final long serialVersionUID = 1L;
+
+        ReplacedSessionException(Exception cause) {
+            super(cause);
+        }
     }
 
     /**

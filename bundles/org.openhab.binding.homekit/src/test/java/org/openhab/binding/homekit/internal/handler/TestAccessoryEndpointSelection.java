@@ -53,6 +53,7 @@ import org.mockito.ArgumentCaptor;
 import org.openhab.binding.homekit.internal.discovery.HomekitEndpoint;
 import org.openhab.binding.homekit.internal.discovery.HomekitMdnsDiscoveryParticipant;
 import org.openhab.binding.homekit.internal.dto.Characteristic;
+import org.openhab.binding.homekit.internal.hapservices.CharacteristicReadWriteClient;
 import org.openhab.binding.homekit.internal.persistence.HomekitKeyStore;
 import org.openhab.binding.homekit.internal.persistence.HomekitTypeProvider;
 import org.openhab.binding.homekit.internal.transport.IpTransport;
@@ -535,25 +536,86 @@ class TestAccessoryEndpointSelection {
     }
 
     @Test
-    void failureOnAReplacedSessionIsIgnored() throws Exception {
+    void failureOnASessionReplacedDuringTheRequestIsIgnored() throws Exception {
         TestHandler handler = createHandler(config(null));
         handler.initialize();
         scheduled.clear();
-        int generation = handler.sessionGeneration();
-        Method attempt = HomekitBaseAccessoryHandler.class.getDeclaredMethod("attemptConnect");
-        attempt.setAccessible(true);
-        attempt.invoke(handler); // a reconnect replaces the session
-        scheduled.clear();
+        CharacteristicReadWriteClient client = mock(CharacteristicReadWriteClient.class);
+        installSession(handler, client);
+        when(client.readCharacteristics(any())).thenAnswer(invocation -> {
+            installSession(handler, mock(CharacteristicReadWriteClient.class)); // a reconnect replaces the session
+            throw new IOException("closed");
+        });
         clearInvocations(callback);
 
-        handler.onCommunicationError(new IOException("closed"), "polling error", generation);
+        Exception failure = assertThrows(Exception.class, () -> handler.readCharacteristics("1.10"));
+        handler.onCommunicationError(failure, "polling error");
 
+        assertInstanceOf(HomekitBaseAccessoryHandler.ReplacedSessionException.class, failure);
         verify(callback, never()).statusUpdated(any(Thing.class), any(ThingStatusInfo.class));
         assertTrue(scheduled.isEmpty(), "the reconnect that replaced the session is under way");
+    }
 
-        handler.onCommunicationError(new IOException("timeout"), "polling error", handler.sessionGeneration());
+    @Test
+    void failureOfARequestOnTheCurrentSessionIsReported() throws Exception {
+        TestHandler handler = createHandler(config(null));
+        handler.initialize();
+        int generation = sessionGeneration(handler);
+        installSession(handler, mock(CharacteristicReadWriteClient.class));
+        // a reconnect replaced the session before the request selected its client, as when a command waits
+        CharacteristicReadWriteClient current = mock(CharacteristicReadWriteClient.class);
+        installSession(handler, current);
+        assertNotEquals(generation, sessionGeneration(handler));
+        when(current.writeCharacteristics(any())).thenThrow(new IOException("timeout"));
+        clearInvocations(callback);
 
+        Exception failure = assertThrows(Exception.class, () -> handler.writeCharacteristics("{}"));
+        handler.onCommunicationError(failure, "error sending command");
+
+        assertInstanceOf(IOException.class, failure);
         assertEquals(ThingStatusDetail.COMMUNICATION_ERROR, lastStatus().getStatusDetail());
+    }
+
+    @Test
+    void attemptDisposedBeforeTheUpgradeLeavesTheNextLifecycleFree() throws Exception {
+        ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+        this.server = server;
+        startFakeAccessory(server);
+        TestHandler handler = createHandler(config("127.0.0.1:" + server.getLocalPort()));
+        Ed25519PrivateKeyParameters controllerKey = keyStore.getControllerKey();
+        when(keyStore.getControllerKey()).thenAnswer(invocation -> {
+            handler.dispose(); // the Thing is disabled while Pair-Verify is being set up
+            return controllerKey;
+        });
+        handler.initialize();
+
+        assertTimeoutPreemptively(Duration.ofSeconds(30), this::runScheduled);
+
+        Field upgrade = HomekitBaseAccessoryHandler.class.getDeclaredField("sessionUpgradeInProgress");
+        upgrade.setAccessible(true);
+        assertFalse(((AtomicBoolean) upgrade.get(handler)).get(), "no upgrade runs, so none may hold back the next");
+    }
+
+    /**
+     * Replaces the session as a reconnect does: a new generation, then the client of the new session.
+     */
+    private static void installSession(TestHandler handler, CharacteristicReadWriteClient client) throws Exception {
+        Field lock = HomekitBaseAccessoryHandler.class.getDeclaredField("connectionLock");
+        lock.setAccessible(true);
+        Field generation = HomekitBaseAccessoryHandler.class.getDeclaredField("sessionGeneration");
+        generation.setAccessible(true);
+        Field rwService = HomekitBaseAccessoryHandler.class.getDeclaredField("rwService");
+        rwService.setAccessible(true);
+        synchronized (lock.get(handler)) {
+            generation.set(handler, (int) generation.get(handler) + 1);
+            rwService.set(handler, client);
+        }
+    }
+
+    private static int sessionGeneration(TestHandler handler) throws Exception {
+        Field generation = HomekitBaseAccessoryHandler.class.getDeclaredField("sessionGeneration");
+        generation.setAccessible(true);
+        return (int) generation.get(handler);
     }
 
     @Test

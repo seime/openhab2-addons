@@ -313,6 +313,18 @@ class TestHomekitMdnsDiscoveryParticipant {
     }
 
     @Test
+    void testNewHostNameAtTheSameAddressIsTaken() {
+        participant.createResult(mockService("10.0.0.8", 4567, "C1:4D:5B:11:B0:5A", 1));
+        ServiceInfo renamed = mockService("10.0.0.8", 4567, "C1:4D:5B:11:B0:5A", 1);
+        when(renamed.getServer()).thenReturn("renamed.local.");
+
+        participant.createResult(renamed);
+
+        assertEquals(new HomekitEndpoint("10.0.0.8:4567", "renamed.local:4567"),
+                participant.getEndpoint("C1:4D:5B:11:B0:5A"));
+    }
+
+    @Test
     void testAccessoryWithSeveralAddressesKeepsTheOneInUse() {
         List<HomekitEndpoint> notified = new ArrayList<>();
         participant.addEndpointListener("C1:4D:5B:11:B0:5A", notified::add);

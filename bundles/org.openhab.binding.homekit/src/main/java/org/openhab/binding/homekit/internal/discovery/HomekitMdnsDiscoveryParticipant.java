@@ -382,7 +382,11 @@ public class HomekitMdnsDiscoveryParticipant extends AbstractDiscoveryService im
             if (failed != null) {
                 failedSet.add(failed);
             }
-            HomekitEndpoint known = endpoints.get(key);
+            HomekitEndpoint cached = endpoints.get(key);
+            HomekitEndpoint known = cached == null ? null : renamed(cached, candidates);
+            if (cached != null && known != null && !known.equals(cached) && failedSet.remove(cached)) {
+                failedSet.add(known); // a failure of the address stays a failure under its new name
+            }
             if (known != null && !complete && !failedSet.contains(known) && !candidates.contains(known)
                     && candidates.stream().allMatch(e -> port(e).equals(port(known)))) {
                 logger.trace("Accessory {} also announced at {}; keeping {}", key, candidates, known.ipAddress());
@@ -409,6 +413,22 @@ public class HomekitMdnsDiscoveryParticipant extends AbstractDiscoveryService im
         if (listeners != null) {
             listeners.forEach(listener -> listener.accept(endpoint));
         }
+    }
+
+    /**
+     * Returns the candidate with the address and port of the known endpoint, if the accessory announced them under
+     * another host name, so that the address is kept and the new name taken; or else the known endpoint itself.
+     */
+    private static HomekitEndpoint renamed(HomekitEndpoint known, List<HomekitEndpoint> candidates) {
+        if (candidates.contains(known)) {
+            return known;
+        }
+        for (HomekitEndpoint candidate : candidates) {
+            if (candidate.ipAddress().equals(known.ipAddress())) {
+                return candidate;
+            }
+        }
+        return known;
     }
 
     private static String port(HomekitEndpoint endpoint) {
